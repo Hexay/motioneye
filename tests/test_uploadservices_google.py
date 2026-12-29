@@ -184,7 +184,7 @@ class TestCredentialsFromTheTest(unittest.TestCase):
 
 class _DriveFolders:
     """Google Drive folders, as id: (title, parent id), answering the requests of
-    GoogleDrive._request."""
+    GoogleDrive._request. Titles ending in .mp4 are files."""
 
     def __init__(self, paths):
         self.folders = {}
@@ -225,12 +225,20 @@ class _DriveFolders:
         if method == 'DELETE':
             self._remove(folder_id)
             return b''
-        if query:
-            name = unquote(query).split("title = '")[1].split("'")[0]
+        query = unquote(query)
+        if 'title = ' in query:
+            name = query.split("title = '")[1].split("'")[0]
             found = self._find(folder_id, name)
             answer = {'items': [{'id': found}] if found else []}
         elif path.endswith('/children'):
-            answer = {'items': [{'id': i} for i in self._children(folder_id)]}
+            only_folders = query == "mimeType = 'application/vnd.google-apps.folder'"
+            answer = {
+                'items': [
+                    {'id': i}
+                    for i in self._children(folder_id)
+                    if not (only_folders and self.folders[i][0].endswith('.mp4'))
+                ]
+            }
         else:
             answer = {'title': self.folders[folder_id][0]}
         return json.dumps(answer).encode()
@@ -240,17 +248,36 @@ class TestCleanCloud(unittest.TestCase):
     """Clean Cloud removes the day folders of the upload location that are gone
     locally."""
 
-    def _clean(self, location, cloud_paths, local_folders):
-        drive = _DriveFolders(cloud_paths)
-        service = GoogleDrive('1')
+    def _local_dir(self, folders):
         local_dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, local_dir)
-        for name in local_folders:
+        for name in folders:
             os.mkdir(os.path.join(local_dir, name))
+
+        return local_dir
+
+    def _other_camera(self, location, local_folders, **settings):
+        return {
+            '@upload_service': 'gdrive',
+            '@upload_location': location,
+            '@clean_cloud_enabled': True,
+            '@clean_uploaded': False,
+            'target_dir': self._local_dir(local_folders),
+            'videodevice': '/dev/video0',
+            **{f'@{name}': value for name, value in settings.items()},
+        }
+
+    def _clean(self, location, cloud_paths, local_folders, other_cameras=()):
+        drive = _DriveFolders(cloud_paths)
+        service = GoogleDrive('1')
+        local_dir = self._local_dir(local_folders)
+        cameras = dict(enumerate([{}, *other_cameras], start=1))
 
         with (
             patch.object(service, '_request', side_effect=drive.request),
             patch.object(uploadservices, '_get_service', return_value=service),
+            patch('motioneye.config.get_camera_ids', return_value=list(cameras)),
+            patch('motioneye.config.get_camera', side_effect=cameras.get),
         ):
             uploadservices.clean_cloud(
                 local_dir,
@@ -290,6 +317,61 @@ class TestCleanCloud(unittest.TestCase):
         paths = self._clean('/', ['2026-11-10', 'documents'], ['2026-11-14'])
 
         self.assertEqual(['2026-11-10', 'documents'], paths)
+
+    def test_files_in_the_location_are_kept(self):
+        paths = self._clean(
+            '/cams', ['cams/2026-11-10', 'cams/new.mp4'], ['2026-11-14']
+        )
+
+        self.assertEqual(['cams', 'cams/new.mp4'], paths)
+
+    def test_folders_of_a_camera_with_the_same_location_are_kept(self):
+        # with or without the slashes it is the same location
+        other = self._other_camera('cams/', ['2026-11-12', '2026-11-14'])
+        paths = self._clean(
+            '/cams',
+            ['cams/2026-11-10', 'cams/2026-11-12', 'cams/2026-11-14'],
+            ['2026-11-14'],
+            [other],
+        )
+
+        self.assertEqual(['cams', 'cams/2026-11-12', 'cams/2026-11-14'], paths)
+
+    def test_the_location_of_another_camera_in_this_one_is_kept(self):
+        cloud = ['cams/2026-11-10', 'cams/2026-11-14', 'cams/Camera2/a/2026-11-13']
+        other = self._other_camera('/cams/Camera2/a', [])
+        paths = self._clean('/cams', cloud, ['2026-11-14'], [other])
+
+        self.assertNotIn('cams/2026-11-10', paths)
+        self.assertIn('cams/Camera2/a/2026-11-13', paths)
+
+    def test_a_location_shared_with_a_camera_that_keeps_its_uploads_is_not_cleaned(
+        self,
+    ):
+        cloud = ['cams/2026-11-10', 'cams/2026-11-14']
+        days = ['2026-11-14']
+        for name, other in (
+            ('disabled', self._other_camera('/cams', days, clean_cloud_enabled=False)),
+            ('files removed', self._other_camera('/cams', days, clean_uploaded=True)),
+            ('no folders', self._other_camera('/cams', [])),
+        ):
+            with self.subTest(name):
+                paths = self._clean('/cams', cloud, days, [other])
+
+                self.assertEqual(['cams', *cloud], paths)
+
+    def test_other_locations_and_services_do_not_matter(self):
+        paths = self._clean(
+            '/cams',
+            ['cams/2026-11-10', 'cams/2026-11-14'],
+            ['2026-11-14'],
+            [
+                self._other_camera('/cams2', ['2026-11-10']),
+                self._other_camera('/cams', ['2026-11-10'], upload_service='ftp'),
+            ],
+        )
+
+        self.assertEqual(['cams', 'cams/2026-11-14'], paths)
 
 
 class TestExpiredAccessToken(unittest.TestCase):

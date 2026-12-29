@@ -565,6 +565,18 @@ def cleanup_media(media_type: str) -> None:
         if not utils.is_local_motion_camera(camera_config):
             continue
 
+        if (
+            media_type == 'picture'  # only once per cleanup, not for movies again
+            and camera_config.get('@upload_enabled')
+            and camera_config.get('@upload_service') == 'gdrive'
+            and camera_config.get('@clean_cloud_enabled')
+            and not camera_config.get('@upload_subfolders')
+        ):
+            logging.info(
+                f'not cleaning the cloud for camera with id {camera_id}: '
+                '"Include Subfolders" is disabled'
+            )
+
         preserve_media = camera_config.get(f'@preserve_{media_type}s', 0)
         if preserve_media == 0:
             continue  # preserve forever
@@ -595,6 +607,9 @@ def cleanup_media(media_type: str) -> None:
             # the source of truth no longer, so cloud cleanup must be skipped to
             # avoid deleting the just-uploaded copies (see #3089)
             and not camera_config.get('@clean_uploaded')
+            # without subfolders, there are no cloud folders to compare the local
+            # folders with
+            and camera_config.get('@upload_subfolders')
             and camera_id
             and service_name
             and cloud_dir

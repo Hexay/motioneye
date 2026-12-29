@@ -1561,6 +1561,47 @@ class TestRemoveOlderFiles(unittest.TestCase):
         self.assertEqual(self._files(), [os.path.join('2024-01-01', 'new.jpg')])
 
 
+class TestCleanupMediaCloud(unittest.TestCase):
+    def _cloud_info(self, **settings):
+        """Return the cloud info that cleanup_media() passes on."""
+        camera = {
+            'videodevice': '/dev/video0',
+            'movie_output': True,
+            'picture_filename': '',
+            'snapshot_filename': '',
+            'target_dir': '/media/Camera1',
+            '@preserve_movies': 7,
+            '@upload_enabled': True,
+            '@upload_service': 'gdrive',
+            '@upload_location': '/cams',
+            '@upload_subfolders': True,
+            '@clean_cloud_enabled': True,
+            **{f'@{name}': value for name, value in settings.items()},
+        }
+        with (
+            patch('motioneye.mediafiles.config.get_camera_ids', return_value=[1]),
+            patch('motioneye.mediafiles.config.get_camera', return_value=camera),
+            patch('motioneye.mediafiles._remove_older_files') as remove,
+        ):
+            mediafiles.cleanup_media('picture')
+            mediafiles.cleanup_media('movie')
+
+        return remove.call_args[0][2]
+
+    def test_cloud_is_cleaned_only_with_subfolders(self):
+        self.assertEqual(
+            {'camera_id': 1, 'service_name': 'gdrive', 'cloud_dir': '/cams'},
+            self._cloud_info(),
+        )
+        # the uploads are directly in the location, so all of them were deleted
+        with self.assertLogs(level='INFO') as logs:
+            self.assertEqual({}, self._cloud_info(upload_subfolders=False))
+
+        # once for pictures and movies together
+        self.assertEqual(1, len(logs.output))
+        self.assertIn('"Include Subfolders" is disabled', logs.output[0])
+
+
 class TestDelMedia(unittest.TestCase):
     def setUp(self):
         # in a parent directory, to check that it is kept as well

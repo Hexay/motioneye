@@ -380,6 +380,7 @@ class GoogleDrive(GoogleBase):
     )
     CREATE_FOLDER_URL: str = 'https://www.googleapis.com/drive/v2/files'
     BOUNDARY: str = 'motioneye_multipart_boundary'
+    FOLDER_MIME_TYPE: str = 'application/vnd.google-apps.folder'
     FOLDER_ID_LIFE_TIME: int = 300  # 5 minutes
 
     def upload_data(self, filename, mime_type, data, ctime, camera_name):
@@ -492,7 +493,7 @@ class GoogleDrive(GoogleBase):
         metadata = {
             'title': child_name,
             'parents': [{'id': parent_id}],
-            'mimeType': 'application/vnd.google-apps.folder',
+            'mimeType': self.FOLDER_MIME_TYPE,
         }
 
         body = json.dumps(metadata).encode()
@@ -509,7 +510,7 @@ class GoogleDrive(GoogleBase):
         folder_id = 'root'
         for name in cloud_dir.split('/'):
             folder_id = self._get_folder_id_by_name(folder_id, name, False)
-        children: list = self._get_children(folder_id)
+        children: list = self._get_child_folders(folder_id)
         self.info(
             f'found {len(local_folders)}/{len(children)} folder(s) in local/cloud'
         )
@@ -526,8 +527,11 @@ class GoogleDrive(GoogleBase):
         self.info(f'deleted {removed_count} cloud folder(s)')
         return removed_count
 
-    def _get_children(self, file_id) -> list:
-        url = f'{self.CREATE_FOLDER_URL}/{file_id}/children'
+    def _get_child_folders(self, file_id) -> list:
+        url = self.CHILDREN_URL % {
+            'parent_id': file_id,
+            'query': quote(f"mimeType = '{self.FOLDER_MIME_TYPE}'"),
+        }
         response = self._request(url)
 
         try:
@@ -1615,18 +1619,72 @@ def _save(services: dict[str, dict[str, UploadService]]) -> None:
             )
 
 
+def _normalize_location(location: str) -> str:
+    return '/'.join(p.strip() for p in location.split('/') if p.strip())
+
+
+def _get_folders_of_other_cameras(
+    camera_id: int, service_name: str, cloud_dir: str
+) -> set[str] | None:
+    """Return the folders in the upload location cloud_dir that other cameras
+    still need, or None if any folder in it may still be needed."""
+    # local import to avoid the config <-> uploadservices circular import
+    from motioneye import config
+
+    folders: set[str] = set()
+    for other_id in config.get_camera_ids():
+        other = config.get_camera(other_id)
+        if (
+            other_id == camera_id
+            or not utils.is_local_motion_camera(other)
+            or other.get('@upload_service') != service_name
+        ):
+            continue
+
+        location = _normalize_location(other.get('@upload_location') or '')
+        if location.startswith(cloud_dir + '/'):
+            # the other camera uploads to a folder in this location
+            folders.add(location[len(cloud_dir) + 1 :].split('/')[0])
+            continue
+
+        if location != cloud_dir:
+            continue
+
+        # without local folders, its disk may be missing
+        local_folders = next(os.walk(other['target_dir']), ('', [], []))[1]
+        if (
+            not other.get('@clean_cloud_enabled')
+            or other.get('@clean_uploaded')
+            or not local_folders
+        ):
+            logging.info(
+                f'not cleaning cloud folder "{cloud_dir}" of camera with id {camera_id}: '
+                f'camera with id {other_id} uploads to it too, and has Clean Cloud '
+                'disabled, removes files after upload or has no local folders'
+            )
+            return None
+
+        folders.update(local_folders)
+
+    return folders
+
+
 def clean_cloud(local_dir: str, data: dict, info: dict) -> None:
     camera_id: int = info['camera_id']
     service_name: str = info['service_name']
     # the whole upload location, not only its first folder (#1463); never the root
-    cloud_dir: str = '/'.join(
-        p.strip() for p in info['cloud_dir'].split('/') if p.strip()
-    )
+    cloud_dir: str = _normalize_location(info['cloud_dir'])
 
     logging.debug(f'clean_cloud({camera_id}, {service_name}, {local_dir}, {cloud_dir})')
 
     if service_name and local_dir and cloud_dir:
-        local_folders: list = next(os.walk(local_dir))[1]
+        folders_of_others = _get_folders_of_other_cameras(
+            camera_id, service_name, cloud_dir
+        )
+        if folders_of_others is None:
+            return
+
+        local_folders: list = [*next(os.walk(local_dir))[1], *folders_of_others]
         service: UploadService | None = _get_service(camera_id, service_name)
         if service is None:
             logging.error(
